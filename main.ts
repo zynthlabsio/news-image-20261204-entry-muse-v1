@@ -6,13 +6,53 @@
 //
 // Local run: mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { copyFileSync } from 'node:fs';
+import { copyFileSync, readFileSync } from 'node:fs';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const SRC = new URL('./entry.png', import.meta.url);
+validatePoster(SRC);
 copyFileSync(SRC, join(OUT, 'entry.png'));
+
+// Design note: the poster is a fixed render — two runs must produce
+// byte-identical output, and the output must be the shipped entry.png, not
+// a stale or truncated copy. So the run reports the output's sha256 and byte
+// size, then checks the copy's hash against the source's and fails loudly
+// on any mismatch, before the gate ever sees it.
+const outPath = join(OUT, 'entry.png');
+const sourceHash = createHash('sha256').update(readFileSync(SRC)).digest('hex');
+const outputBytes = readFileSync(outPath);
+const outputHash = createHash('sha256').update(outputBytes).digest('hex');
+console.log(`main.ts: wrote ${outPath} (${outputBytes.length.toLocaleString('en-US')} bytes, sha256 ${outputHash})`);
+if (outputHash !== sourceHash) throw new Error(`main.ts: output hash ${outputHash} does not match shipped entry.png hash ${sourceHash}`);
+
+/**
+ * Startup validation: the shipped poster must be exactly the 1024x1024 PNG
+ * under the 1 MiB cap. Throws with a clear message when it is not, so a bad
+ * render fails loudly here instead of silently reaching the grader.
+ */
+function validatePoster(file: URL): void {
+  const fd = openSync(file, 'r');
+  let bytes: number;
+  let head: Buffer;
+  try {
+    bytes = fstatSync(fd).size;
+    head = Buffer.alloc(Math.min(bytes, 33));
+    head = head.subarray(0, readSync(fd, head, 0, head.length, 0));
+  } finally {
+    closeSync(fd);
+  }
+  const name = file.pathname.slice(file.pathname.lastIndexOf('/') + 1);
+  const png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (head.length < 25 || !png.every((v, i) => head[i] === v)) throw new Error(`main.ts: ${name} is not a PNG (bad 8-byte signature)`);
+  if (String.fromCharCode(...head.subarray(12, 16)) !== 'IHDR') throw new Error(`main.ts: ${name} has no IHDR chunk where one belongs`);
+  const width = head.readUInt32BE(16);
+  const height = head.readUInt32BE(20);
+  if (width !== 1024 || height !== 1024) throw new Error(`main.ts: ${name} is ${width}x${height} pixels, expected 1024x1024`);
+  if (bytes > 1048576) throw new Error(`main.ts: ${name} is ${bytes.toLocaleString('en-US')} bytes, over the 1 MiB cap`);
+}
 
 // The gate's limits (PNG, at most 1 MiB and 1024x1024). The gate refuses a
 // picture past them, not this program, which copies it either way; it names
